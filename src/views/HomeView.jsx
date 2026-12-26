@@ -10,38 +10,85 @@ import {
   Sparkles,
   ChevronDown,
   ChevronUp,
+  SlidersHorizontal,
+  Plus,
+  X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.jsx';
 import { QuickUrlBar } from '../components/QuickUrlBar.jsx';
 import { VideoCard, VideoCardSkeleton } from '../components/VideoCard.jsx';
-import { fetchHomeFeed } from '../utils/api.js';
+import { fetchForYouFeed, fetchHomeFeed } from '../utils/api.js';
+import { INTEREST_PRESETS } from '../utils/storage.js';
 
 const HOME_CATEGORIES = [
-  { id: 'all', label: 'All' },
-  { id: 'music', label: 'Music' },
-  { id: 'gaming', label: 'Gaming' },
-  { id: 'technology', label: 'Technology' },
+  { id: 'foryou', label: 'For You' },
+  { id: 'coding', label: 'Coding' },
+  { id: 'webdev', label: 'Web Dev' },
+  { id: 'aitech', label: 'AI & Tech' },
   { id: 'education', label: 'Education' },
-  { id: 'entertainment', label: 'Entertainment' },
-  { id: 'news', label: 'News' },
-  { id: 'sports', label: 'Sports' },
   { id: 'podcasts', label: 'Podcasts' },
+  { id: 'gaming', label: 'Gaming' },
+  { id: 'music', label: 'Music' },
+  { id: 'sports', label: 'Sports' },
+  { id: 'news', label: 'News' },
   { id: 'live', label: 'Live' },
 ];
+
+function extractHistoryTopics(history = [], favorites = []) {
+  const stopWords = new Set([
+    'video',
+    'official',
+    'full',
+    'course',
+    'tutorial',
+    'with',
+    'from',
+    'this',
+    'that',
+    'your',
+    'best',
+    '2024',
+    '2025',
+    '2026',
+    'hindi',
+    'english',
+    'youtube',
+    'shorts',
+  ]);
+  const counts = {};
+  for (const item of [...favorites.slice(0, 6), ...history.slice(0, 10)]) {
+    const words = (item.title || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9+\s#]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !stopWords.has(w));
+    for (const w of words) {
+      counts[w] = (counts[w] || 0) + 1;
+    }
+  }
+  return Object.entries(counts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([word]) => word);
+}
 
 export function HomeView() {
   const {
     history,
+    favorites,
     subscriptions,
     hiddenChannels,
     notInterested,
     navigate,
     removeHistoryItem,
     preferences,
+    updatePreferences,
   } = useApp();
 
-  const [category, setCategory] = useState('all');
+  const [category, setCategory] = useState('foryou');
   const [showQuickUrl, setShowQuickUrl] = useState(false);
+  const [showInterestsEditor, setShowInterestsEditor] = useState(false);
+  const [customTopic, setCustomTopic] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [feedState, setFeedState] = useState({
@@ -52,6 +99,27 @@ export function HomeView() {
     quotaFallback: false,
   });
 
+  const userInterests = useMemo(
+    () =>
+      Array.isArray(preferences.interests) && preferences.interests.length > 0
+        ? preferences.interests
+        : ['Coding & Programming', 'Web Development', 'AI & Tech'],
+    [preferences.interests]
+  );
+
+  const combinedTopics = useMemo(() => {
+    const learned = extractHistoryTopics(history, favorites);
+    return [...new Set([...userInterests, ...learned])].slice(0, 5);
+  }, [userInterests, history, favorites]);
+
+  const followedChannelIds = useMemo(
+    () =>
+      subscriptions
+        .map((s) => s.channelId)
+        .filter((cid) => cid && cid.startsWith('UC')),
+    [subscriptions]
+  );
+
   const loadFeed = async ({ cat = category, pageToken = '', append = false, force = false } = {}) => {
     if (append) {
       setLoadingMore(true);
@@ -59,12 +127,21 @@ export function HomeView() {
       setLoading(true);
     }
 
-    const res = await fetchHomeFeed({
-      region: preferences.regionCode || 'IN',
-      category: cat,
-      pageToken,
-      forceRefresh: force,
-    });
+    const res =
+      cat === 'foryou'
+        ? await fetchForYouFeed({
+            topics: combinedTopics,
+            channels: followedChannelIds,
+            region: preferences.regionCode || 'IN',
+            pageToken,
+            forceRefresh: force,
+          })
+        : await fetchHomeFeed({
+            region: preferences.regionCode || 'IN',
+            category: cat,
+            pageToken,
+            forceRefresh: force,
+          });
 
     if (!res.configured) {
       setFeedState({
@@ -86,7 +163,10 @@ export function HomeView() {
       setFeedState((prev) => {
         const incoming = res.items || [];
         const merged = append
-          ? [...prev.items, ...incoming.filter((v) => !prev.items.some((p) => p.videoId === v.videoId))]
+          ? [
+              ...prev.items,
+              ...incoming.filter((v) => !prev.items.some((p) => p.videoId === v.videoId)),
+            ]
           : incoming;
         return {
           configured: true,
@@ -105,18 +185,29 @@ export function HomeView() {
   useEffect(() => {
     loadFeed({ cat: category });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [category, preferences.regionCode]);
+  }, [category, preferences.regionCode, userInterests.join('|'), followedChannelIds.join('|')]);
 
-  // Personalize ranking (boost followed channels & frequently watched categories) and apply user filters
+  const toggleInterest = (topic) => {
+    const exists = userInterests.includes(topic);
+    const next = exists
+      ? userInterests.filter((t) => t !== topic)
+      : [...userInterests, topic];
+    if (next.length === 0) return; // keep at least 1 topic active
+    updatePreferences({ interests: next });
+  };
+
+  const handleAddCustomTopic = (e) => {
+    e.preventDefault();
+    const cleaned = customTopic.trim();
+    if (!cleaned) return;
+    if (!userInterests.includes(cleaned)) {
+      updatePreferences({ interests: [cleaned, ...userInterests].slice(0, 8) });
+    }
+    setCustomTopic('');
+  };
+
   const visibleFeed = useMemo(() => {
     const followedSet = new Set(subscriptions.map((s) => s.channelId));
-    const categoryWeight = {};
-    for (const h of history.slice(0, 40)) {
-      if (h.categoryId) {
-        categoryWeight[h.categoryId] = (categoryWeight[h.categoryId] || 0) + 1;
-      }
-    }
-
     return feedState.items
       .filter(
         (v) =>
@@ -125,21 +216,19 @@ export function HomeView() {
           !hiddenChannels.includes(v.channelTitle)
       )
       .sort((a, b) => {
-        const scoreA =
-          (followedSet.has(a.channelId) ? 10 : 0) + (categoryWeight[a.categoryId] || 0);
-        const scoreB =
-          (followedSet.has(b.channelId) ? 10 : 0) + (categoryWeight[b.categoryId] || 0);
+        const scoreA = followedSet.has(a.channelId) ? 5 : 0;
+        const scoreB = followedSet.has(b.channelId) ? 5 : 0;
         return scoreB - scoreA;
       });
-  }, [feedState.items, subscriptions, history, notInterested, hiddenChannels]);
+  }, [feedState.items, subscriptions, notInterested, hiddenChannels]);
 
   const continueWatching = useMemo(() => history.slice(0, 4), [history]);
   const isCompact = preferences.density === 'compact';
 
   return (
     <div className="space-y-6 animate-fade-in">
-      {/* Traditional YouTube Category Navigation Bar + Quick URL Trigger */}
-      <div className="flex items-center justify-between gap-3">
+      {/* Category Navigation Bar + Personalize Interests + Quick URL */}
+      <div className="flex items-center justify-between gap-2">
         <div
           className="flex-1 flex items-center gap-2 overflow-x-auto pb-1.5 no-scrollbar"
           role="tablist"
@@ -166,31 +255,134 @@ export function HomeView() {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowQuickUrl((s) => !s)}
-          className={`btn-subtle py-1.5 px-3 text-xs shrink-0 ${
-            showQuickUrl ? 'border-accent/40 text-accent' : ''
-          }`}
-        >
-          <Link2 className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Paste URL</span>
-          {showQuickUrl ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowInterestsEditor((s) => !s)}
+            className={`btn-subtle py-1.5 px-3 text-xs ${
+              showInterestsEditor ? 'border-accent/40 text-accent' : ''
+            }`}
+            title="Customize your For You topics"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Interests</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowQuickUrl((s) => !s)}
+            className={`btn-subtle py-1.5 px-3 text-xs ${
+              showQuickUrl ? 'border-accent/40 text-accent' : ''
+            }`}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Paste URL</span>
+            {showQuickUrl ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
       </div>
 
-      {/* Collapsible Quick Video Player (always available, never crowds the YouTube feed) */}
-      {(showQuickUrl || !feedState.configured) && <QuickUrlBar compact={feedState.configured} />}
+      {/* Personalized Interests Editor Panel */}
+      {showInterestsEditor && (
+        <div className="glass-card rounded-2xl p-4 sm:p-5 space-y-3.5 border-accent/25 animate-slide-up">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-zinc-900 dark:text-white">
+                Tune Your &ldquo;For You&rdquo; Feed
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Select topics you care about (blended automatically with your Followed Channels and Watch History).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowInterestsEditor(false)}
+              className="btn-ghost p-1.5"
+              aria-label="Close interests editor"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-      {/* Quota Fallback Notice */}
-      {feedState.quotaFallback && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 text-xs text-amber-300 flex items-center gap-2">
-          <Sparkles className="h-4 w-4 shrink-0" />
-          Showing cached YouTube recommendations because the daily YouTube Data API quota was reached.
+          <div className="flex flex-wrap gap-2">
+            {[...new Set([...userInterests, ...INTEREST_PRESETS])].map((topic) => {
+              const active = userInterests.includes(topic);
+              return (
+                <button
+                  key={topic}
+                  type="button"
+                  onClick={() => toggleInterest(topic)}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold border transition-all ${
+                    active
+                      ? 'bg-accent/15 border-accent/40 text-accent'
+                      : 'bg-zinc-100 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-300 hover:border-white/20'
+                  }`}
+                >
+                  {active ? '✓ ' : '+ '}
+                  {topic}
+                </button>
+              );
+            })}
+          </div>
+
+          <form onSubmit={handleAddCustomTopic} className="flex gap-2 max-w-md">
+            <input
+              type="text"
+              value={customTopic}
+              onChange={(e) => setCustomTopic(e.target.value)}
+              placeholder="Add custom topic (e.g., C++ DSA, React, Node.js)..."
+              maxLength={40}
+              className="input-glass flex-1 py-1.5 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={!customTopic.trim()}
+              className="btn-primary py-1.5 px-3 text-xs"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add
+            </button>
+          </form>
         </div>
       )}
 
-      {/* Primary YouTube-Style Recommendation Grid */}
+      {/* Collapsible Quick Video/Playlist URL Bar */}
+      {(showQuickUrl || !feedState.configured) && <QuickUrlBar compact={feedState.configured} />}
+
+      {/* Active For You Context Chip */}
+      {category === 'foryou' && feedState.configured && !loading && visibleFeed.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+          <span className="inline-flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 text-accent" />
+            Personalized for:{' '}
+            <strong className="text-zinc-800 dark:text-zinc-200">
+              {userInterests.slice(0, 3).join(', ')}
+            </strong>
+            {followedChannelIds.length > 0 ? ` + ${followedChannelIds.length} followed channels` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => loadFeed({ cat: category, force: true })}
+            className="inline-flex items-center gap-1 hover:text-accent transition-colors"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Refresh
+          </button>
+        </div>
+      )}
+
+      {feedState.quotaFallback && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 text-xs text-amber-300 flex items-center gap-2">
+          <Sparkles className="h-4 w-4 shrink-0" />
+          Showing cached recommendations because the daily YouTube Data API quota was reached.
+        </div>
+      )}
+
+      {/* Primary Video Recommendation Grid */}
       <section className="space-y-4">
         {loading && (
           <div
@@ -204,7 +396,6 @@ export function HomeView() {
           </div>
         )}
 
-        {/* Honest API Setup State — Zero Fake Videos */}
         {!loading && !feedState.configured && (
           <div className="glass-card rounded-2xl p-6 max-w-2xl">
             <div className="flex items-start gap-4">
@@ -213,14 +404,14 @@ export function HomeView() {
               </span>
               <div className="space-y-2.5">
                 <h2 className="text-base font-bold text-zinc-900 dark:text-white">
-                  Connect YouTube Data API v3 for Live Homepage Recommendations
+                  Connect YouTube Data API v3 for Live Personalized Recommendations
                 </h2>
                 <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  YouTube Cinema never shows fake videos or fabricated stats. Add{' '}
+                  Add{' '}
                   <code className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-xs">
                     YOUTUBE_API_KEY
                   </code>{' '}
-                  in your Netlify site environment variables to unlock real homepage recommendations, category feeds, search, and related videos. Direct URL playback works right now above.
+                  in your Netlify site environment variables to unlock your personalized feed, search, and related videos. Direct URL playback works right now above.
                 </p>
               </div>
             </div>
@@ -283,7 +474,7 @@ export function HomeView() {
         )}
       </section>
 
-      {/* Continue Watching Shelf (compact secondary row, only when history exists) */}
+      {/* Continue Watching Shelf */}
       {continueWatching.length > 0 && (
         <section className="pt-4 border-t border-zinc-200/70 dark:border-white/[0.07] space-y-3.5">
           <div className="flex items-center justify-between">
@@ -322,7 +513,6 @@ export function HomeView() {
         </section>
       )}
 
-      {/* Followed Channels Quick Banner */}
       {subscriptions.length > 0 && (
         <section className="pt-4 border-t border-zinc-200/70 dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">

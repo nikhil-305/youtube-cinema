@@ -22,6 +22,7 @@ const TTL = {
   VIDEO: 30 * 60 * 1000, // 30 minutes
   CHANNEL: 15 * 60 * 1000, // 15 minutes
   PLAYLIST: 3 * 60 * 1000, // 3 minutes (fresh phone-to-laptop sync)
+  FOR_YOU: 25 * 60 * 1000, // 25 minutes (quota-smart personalized feed)
   OEMBED: 60 * 60 * 1000, // 60 minutes
   SUGGEST: 10 * 60 * 1000, // 10 minutes
 };
@@ -36,7 +37,10 @@ const CATEGORY_MAP = {
   entertainment: { mode: 'popular', categoryId: '24' },
   news: { mode: 'popular', categoryId: '25' },
   sports: { mode: 'popular', categoryId: '17' },
-  podcasts: { mode: 'search', query: 'podcast full episode' },
+  coding: { mode: 'search', query: 'programming coding software engineering tutorial' },
+  webdev: { mode: 'search', query: 'web development react javascript backend tutorial' },
+  aitech: { mode: 'search', query: 'artificial intelligence tech developer news' },
+  podcasts: { mode: 'search', query: 'tech coding podcast full episode' },
   live: { mode: 'live', query: '' },
 };
 
@@ -535,34 +539,238 @@ export async function handler(event) {
       return respond(200, payload, 600);
     }
 
-    // 5. Latest Uploads for a Followed Channel
+    // Helper: Fetch a channel's full uploads via its built-in UU... Uploads Playlist (2 quota units total!)
+    async function fetchUploadsPlaylistPage(channelId, maxResults = 24, pageToken = '') {
+      let uploadsPlaylistId =
+        channelId.startsWith('UC') && channelId.length >= 20 ? `UU${channelId.slice(2)}` : '';
+
+      if (!uploadsPlaylistId) {
+        const chRes = await fetch(
+          `${YOUTUBE_API_BASE}/channels?part=contentDetails&id=${encodeURIComponent(
+            channelId
+          )}&key=${encodeURIComponent(apiKey)}`
+        );
+        if (chRes.ok) {
+          const chData = await chRes.json();
+          uploadsPlaylistId = chData?.items?.[0]?.contentDetails?.relatedPlaylists?.uploads || '';
+        }
+      }
+      if (!uploadsPlaylistId) {
+        return { ok: false, status: 404, error: 'Could not locate uploads playlist for this channel.' };
+      }
+
+      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const res = await fetch(
+        `${YOUTUBE_API_BASE}/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(
+          uploadsPlaylistId
+        )}&maxResults=${maxResults}${pageParam}&key=${encodeURIComponent(apiKey)}`
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: isQuotaError(data) ? 429 : res.status,
+          quotaExceeded: isQuotaError(data),
+          error: isQuotaError(data)
+            ? 'YouTube Data API daily quota exceeded.'
+            : data?.error?.message || 'Unable to load channel videos.',
+        };
+      }
+
+      const rawEntries = (data.items || []).filter((e) => {
+        const vid = e?.contentDetails?.videoId || e?.snippet?.resourceId?.videoId;
+        const t = e?.snippet?.title || '';
+        return vid && t !== 'Private video' && t !== 'Deleted video';
+      });
+
+      const ids = rawEntries
+        .map((e) => e?.contentDetails?.videoId || e?.snippet?.resourceId?.videoId)
+        .filter(Boolean);
+
+      const detailsById = {};
+      if (ids.length > 0) {
+        try {
+          const dRes = await fetch(
+            `${YOUTUBE_API_BASE}/videos?part=contentDetails,statistics,snippet&id=${encodeURIComponent(
+              ids.join(',')
+            )}&key=${encodeURIComponent(apiKey)}`
+          );
+          if (dRes.ok) {
+            const dData = await dRes.json();
+            for (const d of dData.items || []) {
+              detailsById[d.id] = d;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const avatars = await fetchChannelAvatars([channelId], apiKey);
+      const items = rawEntries.map((entry) => {
+        const vid = entry?.contentDetails?.videoId || entry?.snippet?.resourceId?.videoId;
+        const extra = detailsById[vid] || {};
+        return mapVideoItem(
+          {
+            id: vid,
+            snippet: {
+              ...(entry.snippet || {}),
+              ...(extra.snippet || {}),
+              channelId: extra?.snippet?.channelId || channelId,
+            },
+            contentDetails: extra.contentDetails,
+            statistics: extra.statistics,
+          },
+          avatars
+        );
+      });
+
+      return {
+        ok: true,
+        items,
+        nextPageToken: data.nextPageToken || null,
+        totalResults: data?.pageInfo?.totalResults ?? items.length,
+      };
+    }
+
+    // 5. Full Channel Uploads with Pagination (2 quota units via Uploads Playlist UU...)
     if (action === 'channelVideos') {
       const channelId = (params.channelId || '').trim();
       if (!channelId) {
         return respond(400, { configured: true, error: 'channelId is required.' });
       }
-      const maxResults = Math.min(Math.max(parseInt(params.maxResults || '8', 10), 1), 16);
-      const cacheKey = `channel:${channelId}:${maxResults}`;
-      const cached = getCached(cacheKey);
-      if (cached) return respond(200, { ...cached, fromCache: true }, 600);
+      const maxResults = Math.min(Math.max(parseInt(params.maxResults || '24', 10), 1), 50);
+      const pageToken = (params.pageToken || '').trim();
+      const forceRefresh = params.refresh === '1';
+      const cacheKey = `channel_uu:${channelId}:${pageToken}:${maxResults}`;
 
-      const url = `${YOUTUBE_API_BASE}/search?part=snippet&type=video&videoEmbeddable=true&order=date&channelId=${encodeURIComponent(
-        channelId
-      )}&maxResults=${maxResults}&key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(url);
-      const data = await res.json();
-      if (!res.ok) {
-        return respond(isQuotaError(data) ? 429 : res.status, {
+      if (!forceRefresh) {
+        const cached = getCached(cacheKey);
+        if (cached) return respond(200, { ...cached, fromCache: true }, 600);
+      }
+
+      const result = await fetchUploadsPlaylistPage(channelId, maxResults, pageToken);
+      if (!result.ok) {
+        const stale = getCached(cacheKey, true);
+        if (result.quotaExceeded && stale) {
+          return respond(200, { ...stale, fromCache: true, quotaFallback: true }, 120);
+        }
+        return respond(result.status || 500, {
           configured: true,
-          quotaExceeded: isQuotaError(data),
-          error: isQuotaError(data)
-            ? 'YouTube Data API daily quota exceeded.'
-            : data?.error?.message || 'Unable to load channel uploads.',
+          quotaExceeded: Boolean(result.quotaExceeded),
+          error: result.error,
         });
       }
-      const items = await enrichSearchItems(data.items || [], apiKey);
-      const payload = { configured: true, channelId, items };
+
+      const payload = {
+        configured: true,
+        channelId,
+        items: result.items,
+        nextPageToken: result.nextPageToken,
+        totalResults: result.totalResults,
+      };
       setCached(cacheKey, payload, TTL.CHANNEL);
+      return respond(200, payload, 600);
+    }
+
+    // 5b. Personalized "For You" Homepage Feed (Interests + Watch History + Followed Channels)
+    if (action === 'forYou') {
+      const regionCode = (params.region || defaultRegion || 'IN').toUpperCase().slice(0, 2);
+      const rawTopics = (params.topics || 'coding programming,web development')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      const rawChannels = (params.channels || '')
+        .split(',')
+        .map((c) => c.trim())
+        .filter((c) => c.startsWith('UC'))
+        .slice(0, 4);
+      const pageToken = (params.pageToken || '').trim();
+      const forceRefresh = params.refresh === '1';
+
+      const topicQuery = rawTopics.length > 0 ? rawTopics.slice(0, 3).join(' | ') : 'coding programming tutorial';
+      const cacheKey = `foryou:${regionCode}:${topicQuery.toLowerCase()}:${rawChannels.join('|')}:${pageToken}`;
+
+      if (!forceRefresh) {
+        const cached = getCached(cacheKey);
+        if (cached) return respond(200, { ...cached, fromCache: true }, 600);
+      }
+
+      // 1) Fetch fresh uploads from followed channels on page 1 (2 units per channel, very cheap!)
+      let channelItems = [];
+      if (!pageToken && rawChannels.length > 0) {
+        const chResults = await Promise.all(
+          rawChannels.map((cid) => fetchUploadsPlaylistPage(cid, 4, ''))
+        );
+        for (const r of chResults) {
+          if (r.ok && r.items?.length) {
+            channelItems.push(...r.items);
+          }
+        }
+        channelItems.sort(
+          (a, b) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime()
+        );
+      }
+
+      // 2) Fetch interest-matched videos (cached 25 mins)
+      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const searchUrl = `${YOUTUBE_API_BASE}/search?part=snippet&type=video&videoEmbeddable=true&order=relevance&regionCode=${encodeURIComponent(
+        regionCode
+      )}&maxResults=16&q=${encodeURIComponent(topicQuery)}${pageParam}&key=${encodeURIComponent(apiKey)}`;
+
+      const sRes = await fetch(searchUrl);
+      const sData = await sRes.json();
+
+      if (!sRes.ok) {
+        const stale = getCached(cacheKey, true);
+        if (isQuotaError(sData) && stale) {
+          return respond(200, { ...stale, fromCache: true, quotaFallback: true }, 120);
+        }
+        // If search hit quota but followed-channel uploads succeeded, still serve followed uploads!
+        if (channelItems.length > 0) {
+          return respond(200, {
+            configured: true,
+            regionCode,
+            items: channelItems,
+            nextPageToken: null,
+            quotaFallback: true,
+          }, 120);
+        }
+        return respond(isQuotaError(sData) ? 429 : sRes.status, {
+          configured: true,
+          quotaExceeded: isQuotaError(sData),
+          error: isQuotaError(sData)
+            ? 'YouTube Data API daily quota exceeded. Direct URL playback and cached items remain available.'
+            : sData?.error?.message || 'Unable to load personalized feed.',
+        });
+      }
+
+      const interestItems = await enrichSearchItems(sData.items || [], apiKey);
+
+      // Interleave followed channel uploads & interest recommendations without duplicates
+      const seen = new Set();
+      const merged = [];
+      const maxLen = Math.max(channelItems.length, interestItems.length);
+      for (let i = 0; i < maxLen; i += 1) {
+        if (channelItems[i] && !seen.has(channelItems[i].videoId)) {
+          seen.add(channelItems[i].videoId);
+          merged.push(channelItems[i]);
+        }
+        if (interestItems[i] && !seen.has(interestItems[i].videoId)) {
+          seen.add(interestItems[i].videoId);
+          merged.push(interestItems[i]);
+        }
+      }
+
+      const payload = {
+        configured: true,
+        regionCode,
+        topics: rawTopics,
+        nextPageToken: sData.nextPageToken || null,
+        items: merged,
+      };
+      setCached(cacheKey, payload, TTL.FOR_YOU);
       return respond(200, payload, 600);
     }
 

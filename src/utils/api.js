@@ -185,15 +185,49 @@ export async function fetchRelatedVideos(
   return fetchJsonCached(key, `${API_ENDPOINT}?${params.toString()}`, 15 * 60 * 1000, forceRefresh);
 }
 
-export async function fetchChannelUploads(channelId, maxResults = 8) {
+export async function fetchForYouFeed({
+  topics = [],
+  channels = [],
+  region = 'IN',
+  pageToken = '',
+  forceRefresh = false,
+} = {}) {
+  const params = new URLSearchParams({
+    action: 'forYou',
+    region,
+  });
+  if (topics.length > 0) params.set('topics', topics.slice(0, 5).join(','));
+  if (channels.length > 0) params.set('channels', channels.slice(0, 4).join(','));
+  if (pageToken) params.set('pageToken', pageToken);
+  if (forceRefresh) params.set('refresh', '1');
+  const key = `foryou:${region}:${topics.slice(0, 5).join('|').toLowerCase()}:${channels
+    .slice(0, 4)
+    .join('|')}:${pageToken}`;
+  return fetchJsonCached(key, `${API_ENDPOINT}?${params.toString()}`, 25 * 60 * 1000, forceRefresh);
+}
+
+export async function fetchChannelUploads(
+  channelId,
+  options = {}
+) {
   if (!channelId) return { ok: false, items: [] };
-  const key = `channel:${channelId}:${maxResults}`;
+  const opts = typeof options === 'number' ? { maxResults: options } : options;
+  const maxResults = opts.maxResults || 24;
+  const pageToken = opts.pageToken || '';
+  const forceRefresh = Boolean(opts.forceRefresh);
+  const params = new URLSearchParams({
+    action: 'channelVideos',
+    channelId,
+    maxResults: String(maxResults),
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+  if (forceRefresh) params.set('refresh', '1');
+  const key = `channel_uu:${channelId}:${pageToken}:${maxResults}`;
   return fetchJsonCached(
     key,
-    `${API_ENDPOINT}?action=channelVideos&channelId=${encodeURIComponent(
-      channelId
-    )}&maxResults=${maxResults}`,
-    15 * 60 * 1000
+    `${API_ENDPOINT}?${params.toString()}`,
+    15 * 60 * 1000,
+    forceRefresh
   );
 }
 

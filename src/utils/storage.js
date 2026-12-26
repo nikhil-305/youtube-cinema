@@ -39,6 +39,20 @@ export const CATEGORY_LABELS = {
   '28': 'Science & Tech',
 };
 
+export const INTEREST_PRESETS = [
+  'Coding & Programming',
+  'Web Development',
+  'DSA & System Design',
+  'AI & Tech',
+  'Backend & Cloud',
+  'Tech Podcasts',
+  'Science & Engineering',
+  'Finance & Career',
+  'Productivity',
+  'Gaming',
+  'Music',
+];
+
 export const DEFAULT_PREFERENCES = {
   theme: 'dark', // 'dark' | 'light'
   accentId: 'youtube-red',
@@ -49,6 +63,7 @@ export const DEFAULT_PREFERENCES = {
   captionsEnabled: false,
   preferredQuality: 'default', // 'default' | 'hd1080' | 'hd720' | 'large' | 'medium'
   regionCode: 'IN',
+  interests: ['Coding & Programming', 'Web Development', 'AI & Tech'],
 };
 
 export function readStorage(key, fallback) {
