@@ -6,7 +6,7 @@ import {
   readStorage,
   writeStorage,
 } from '../utils/storage.js';
-import { checkApiStatus, fetchVideoDetails, fetchVideoOEmbed } from '../utils/api.js';
+import { checkApiStatus, fetchVideoDetails, fetchVideoOEmbed, fetchYouTubePlaylist } from '../utils/api.js';
 import { getThumbnailUrl } from '../utils/youtubeParser.js';
 import { isSupabaseConfigured, supabase } from '../utils/supabase.js';
 import {
@@ -1000,6 +1000,93 @@ export function AppProvider({ children }) {
     [user?.id]
   );
 
+  const importOrSyncYouTubePlaylist = useCallback(
+    async (playlistId, { forceRefresh = false, silent = false } = {}) => {
+      if (!playlistId) return { ok: false, error: 'Invalid YouTube playlist ID.' };
+      const res = await fetchYouTubePlaylist(playlistId, { forceRefresh });
+      if (!res.configured) {
+        const msg = 'Connect YOUTUBE_API_KEY in Netlify to import & sync YouTube playlists.';
+        if (!silent) showToast(msg, 'error');
+        return { ok: false, configured: false, error: msg };
+      }
+      if (!res.ok || res.error) {
+        const msg = res.error || 'Could not fetch this YouTube playlist.';
+        if (!silent) showToast(msg, 'error');
+        return { ok: false, configured: true, error: msg };
+      }
+
+      const id = `ytpl_${playlistId}`;
+      const nowIso = new Date().toISOString();
+      const incomingVideos = (res.items || []).map((v) => ({
+        videoId: v.videoId,
+        title: v.title || `YouTube Video (${v.videoId})`,
+        channelId: v.channelId || '',
+        channelTitle: v.channelTitle || '',
+        categoryId: v.categoryId || '',
+        duration: v.duration || '',
+        viewCount: v.viewCount ?? null,
+        thumbnail: v.thumbnail || getThumbnailUrl(v.videoId),
+        addedAt: v.publishedAt || nowIso,
+      }));
+
+      let savedPlaylist = null;
+      let addedCount = 0;
+
+      setPlaylists((prev) => {
+        const existing = prev.find((pl) => pl.id === id);
+        if (existing) {
+          const oldIds = new Set(existing.videos.map((v) => v.videoId));
+          addedCount = incomingVideos.filter((v) => !oldIds.has(v.videoId)).length;
+          savedPlaylist = {
+            ...existing,
+            name: existing.name || res.title || 'YouTube Playlist',
+            youtubePlaylistId: playlistId,
+            channelTitle: res.channelTitle || existing.channelTitle || '',
+            lastSyncedAt: nowIso,
+            updatedAt: nowIso,
+            videos: incomingVideos,
+          };
+          return prev.map((pl) => (pl.id === id ? savedPlaylist : pl));
+        }
+        addedCount = incomingVideos.length;
+        savedPlaylist = {
+          id,
+          name: res.title || 'YouTube Playlist',
+          youtubePlaylistId: playlistId,
+          channelTitle: res.channelTitle || '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          lastSyncedAt: nowIso,
+          videos: incomingVideos,
+        };
+        return [savedPlaylist, ...prev];
+      });
+
+      if (user?.id && savedPlaylist) {
+        syncPlaylist(user.id, savedPlaylist).catch(() => {});
+      }
+
+      if (!silent) {
+        showToast(
+          addedCount > 0
+            ? `Synced "${res.title}" (${incomingVideos.length} videos, ${addedCount} new)`
+            : `Synced "${res.title}" — up to date (${incomingVideos.length} videos)`,
+          'success'
+        );
+      }
+
+      return {
+        ok: true,
+        playlistId: id,
+        playlist: savedPlaylist,
+        addedCount,
+        totalCount: incomingVideos.length,
+        skippedCount: res.skippedCount || 0,
+      };
+    },
+    [user?.id, showToast]
+  );
+
   const playCustomPlaylist = useCallback(
     (playlist, startIndex = 0) => {
       if (!playlist?.videos?.length) {
@@ -1206,6 +1293,7 @@ export function AppProvider({ children }) {
       deletePlaylist,
       addVideoToPlaylist,
       removeVideoFromPlaylist,
+      importOrSyncYouTubePlaylist,
       playCustomPlaylist,
       playNextInQueue,
       playPrevInQueue,
@@ -1273,6 +1361,7 @@ export function AppProvider({ children }) {
       deletePlaylist,
       addVideoToPlaylist,
       removeVideoFromPlaylist,
+      importOrSyncYouTubePlaylist,
       playCustomPlaylist,
       playNextInQueue,
       playPrevInQueue,

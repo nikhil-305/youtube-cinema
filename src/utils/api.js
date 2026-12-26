@@ -234,3 +234,16 @@ export async function fetchVideoOEmbed(videoId) {
   }
   return null;
 }
+
+export async function fetchYouTubePlaylist(playlistId, { pageToken = '', forceRefresh = false } = {}) {
+  if (!playlistId) return { ok: false, configured: false, error: 'Playlist ID is required.' };
+  const params = new URLSearchParams({
+    action: 'playlist',
+    playlistId,
+    maxResults: '50',
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+  if (forceRefresh) params.set('refresh', '1');
+  const key = `playlist:${playlistId}:${pageToken}`;
+  return fetchJsonCached(key, `${API_ENDPOINT}?${params.toString()}`, 3 * 60 * 1000, forceRefresh);
+}

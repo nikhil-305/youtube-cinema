@@ -21,6 +21,7 @@ const TTL = {
   RELATED: 15 * 60 * 1000, // 15 minutes
   VIDEO: 30 * 60 * 1000, // 30 minutes
   CHANNEL: 15 * 60 * 1000, // 15 minutes
+  PLAYLIST: 3 * 60 * 1000, // 3 minutes (fresh phone-to-laptop sync)
   OEMBED: 60 * 60 * 1000, // 60 minutes
   SUGGEST: 10 * 60 * 1000, // 10 minutes
 };
@@ -563,6 +564,140 @@ export async function handler(event) {
       const payload = { configured: true, channelId, items };
       setCached(cacheKey, payload, TTL.CHANNEL);
       return respond(200, payload, 600);
+    }
+
+    // 6. Fetch Public/Unlisted YouTube Playlist & Items (3 quota units total)
+    if (action === 'playlist') {
+      const playlistId = (params.playlistId || '').trim();
+      if (!playlistId || !/^[a-zA-Z0-9_-]{10,}$/.test(playlistId)) {
+        return respond(400, { configured: true, error: 'A valid YouTube playlist ID is required.' });
+      }
+      const maxResults = Math.min(Math.max(parseInt(params.maxResults || '50', 10), 1), 50);
+      const pageToken = (params.pageToken || '').trim();
+      const forceRefresh = params.refresh === '1';
+
+      const cacheKey = `playlist:${playlistId}:${pageToken}:${maxResults}`;
+      if (!forceRefresh) {
+        const cached = getCached(cacheKey);
+        if (cached) return respond(200, { ...cached, fromCache: true }, 120);
+      }
+
+      // Fetch playlist metadata (1 unit) + playlist items (1 unit) in parallel
+      const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+      const [metaRes, itemsRes] = await Promise.all([
+        fetch(
+          `${YOUTUBE_API_BASE}/playlists?part=snippet,contentDetails&id=${encodeURIComponent(
+            playlistId
+          )}&key=${encodeURIComponent(apiKey)}`
+        ),
+        fetch(
+          `${YOUTUBE_API_BASE}/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(
+            playlistId
+          )}&maxResults=${maxResults}${pageParam}&key=${encodeURIComponent(apiKey)}`
+        ),
+      ]);
+
+      const [metaData, itemsData] = await Promise.all([metaRes.json(), itemsRes.json()]);
+
+      if (!itemsRes.ok) {
+        const reason = itemsData?.error?.errors?.[0]?.reason || '';
+        const stale = getCached(cacheKey, true);
+        if (isQuotaError(itemsData) && stale) {
+          return respond(200, { ...stale, fromCache: true, quotaFallback: true }, 120);
+        }
+        const isPrivateOrMissing =
+          reason === 'playlistNotFound' ||
+          reason === 'playlistItemsNotAccessible' ||
+          itemsRes.status === 404 ||
+          itemsRes.status === 403;
+        return respond(isQuotaError(itemsData) ? 429 : itemsRes.status, {
+          configured: true,
+          quotaExceeded: isQuotaError(itemsData),
+          error: isQuotaError(itemsData)
+            ? 'YouTube Data API daily quota exceeded. Try again later.'
+            : isPrivateOrMissing
+              ? 'This playlist is Private or unavailable. Change its visibility to Public or Unlisted in the YouTube app and try again.'
+              : itemsData?.error?.message || 'Unable to fetch YouTube playlist.',
+        });
+      }
+
+      const rawPlaylist = metaData?.items?.[0];
+      const rawItems = itemsData?.items || [];
+      let skippedCount = 0;
+
+      const validItems = [];
+      for (const entry of rawItems) {
+        const vid = entry?.contentDetails?.videoId || entry?.snippet?.resourceId?.videoId || '';
+        const title = entry?.snippet?.title || '';
+        if (!vid || title === 'Private video' || title === 'Deleted video') {
+          skippedCount += 1;
+          continue;
+        }
+        validItems.push({
+          videoId: vid,
+          title,
+          channelId: entry?.snippet?.videoOwnerChannelId || entry?.snippet?.channelId || '',
+          channelTitle: entry?.snippet?.videoOwnerChannelTitle || entry?.snippet?.channelTitle || '',
+          publishedAt: entry?.contentDetails?.videoPublishedAt || entry?.snippet?.publishedAt || '',
+          thumbnail:
+            entry?.snippet?.thumbnails?.high?.url ||
+            entry?.snippet?.thumbnails?.medium?.url ||
+            `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          position: entry?.snippet?.position ?? 0,
+        });
+      }
+
+      // Enrich durations & view counts in one batched 1-unit videos.list call
+      const ids = validItems.map((v) => v.videoId);
+      const detailsById = {};
+      if (ids.length > 0) {
+        try {
+          const dRes = await fetch(
+            `${YOUTUBE_API_BASE}/videos?part=contentDetails,statistics,snippet&id=${encodeURIComponent(
+              ids.join(',')
+            )}&key=${encodeURIComponent(apiKey)}`
+          );
+          if (dRes.ok) {
+            const dData = await dRes.json();
+            for (const d of dData.items || []) {
+              detailsById[d.id] = d;
+            }
+          }
+        } catch {
+          // Non-fatal: proceed with playlistItems snippet data
+        }
+      }
+
+      const videos = validItems.map((v) => {
+        const extra = detailsById[v.videoId] || {};
+        const dur = extra?.contentDetails?.duration ? formatDuration(extra.contentDetails.duration) : '';
+        return {
+          videoId: v.videoId,
+          title: extra?.snippet?.title || v.title,
+          channelId: extra?.snippet?.channelId || v.channelId,
+          channelTitle: extra?.snippet?.channelTitle || v.channelTitle,
+          categoryId: extra?.snippet?.categoryId || '',
+          publishedAt: extra?.snippet?.publishedAt || v.publishedAt,
+          thumbnail: v.thumbnail,
+          duration: dur,
+          viewCount: extra?.statistics?.viewCount ? Number(extra.statistics.viewCount) : null,
+        };
+      });
+
+      const payload = {
+        configured: true,
+        playlistId,
+        title: rawPlaylist?.snippet?.title || `YouTube Playlist (${playlistId.slice(0, 10)})`,
+        channelTitle: rawPlaylist?.snippet?.channelTitle || '',
+        itemCount: rawPlaylist?.contentDetails?.itemCount ?? videos.length,
+        skippedCount,
+        nextPageToken: itemsData?.nextPageToken || null,
+        syncedAt: new Date().toISOString(),
+        items: videos,
+      };
+
+      setCached(cacheKey, payload, TTL.PLAYLIST);
+      return respond(200, payload, forceRefresh ? 0 : 120);
     }
 
     return respond(400, { configured: true, error: `Unsupported action: ${action}` });

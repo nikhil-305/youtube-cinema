@@ -8,14 +8,22 @@ import {
   Clock,
   Film,
   ClipboardPaste,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.jsx';
 import { formatSeconds, getThumbnailUrl, parseYouTubeInput } from '../utils/youtubeParser.js';
 
 export function QuickUrlBar({ compact = false }) {
-  const { playVideo, setPlaylistModalVideo, showToast } = useApp();
+  const {
+    playVideo,
+    setPlaylistModalVideo,
+    importOrSyncYouTubePlaylist,
+    navigate,
+    showToast,
+  } = useApp();
   const [urlInput, setUrlInput] = useState('');
   const [submittedError, setSubmittedError] = useState('');
+  const [importing, setImporting] = useState(false);
 
   const liveParse = useMemo(() => {
     if (!urlInput.trim()) return null;
@@ -37,6 +45,19 @@ export function QuickUrlBar({ compact = false }) {
       isShort: result.isShort,
     });
     setUrlInput('');
+  };
+
+  const handleImportPlaylist = async () => {
+    if (!liveParse?.valid || !liveParse.playlistId) return;
+    setImporting(true);
+    const res = await importOrSyncYouTubePlaylist(liveParse.playlistId, { forceRefresh: true });
+    setImporting(false);
+    if (res.ok) {
+      setUrlInput('');
+      navigate('playlists');
+    } else if (res.error) {
+      setSubmittedError(res.error);
+    }
   };
 
   const handlePasteClipboard = async () => {
@@ -66,7 +87,6 @@ export function QuickUrlBar({ compact = false }) {
         compact ? 'p-4' : 'p-5 sm:p-7'
       }`}
     >
-      {/* Subtle decorative ambient accent */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute -top-24 -right-24 h-56 w-56 rounded-full bg-accent/15 blur-3xl"
@@ -80,11 +100,11 @@ export function QuickUrlBar({ compact = false }) {
             </span>
             <div>
               <h2 className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white">
-                Quick Video Player
+                Quick Video &amp; Playlist Player
               </h2>
               {!compact && (
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Paste any YouTube watch link, Shorts URL, youtu.be link, or playlist — no API key needed.
+                  Paste any YouTube video, Shorts, youtu.be link, or Public/Unlisted playlist URL to watch or sync.
                 </p>
               )}
             </div>
@@ -107,7 +127,7 @@ export function QuickUrlBar({ compact = false }) {
               setUrlInput(e.target.value);
               if (submittedError) setSubmittedError('');
             }}
-            placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/... or Shorts"
+            placeholder="Paste YouTube video, Shorts, or playlist URL (youtube.com/playlist?list=...)..."
             aria-label="YouTube video or playlist URL"
             className="input-glass flex-1 py-3 text-sm"
           />
@@ -116,7 +136,19 @@ export function QuickUrlBar({ compact = false }) {
               <Play className="h-4 w-4 fill-current" />
               Watch Now
             </button>
-            {liveParse?.valid && liveParse.videoId && (
+            {liveParse?.valid && liveParse.playlistId && (
+              <button
+                type="button"
+                disabled={importing}
+                onClick={handleImportPlaylist}
+                className="btn-subtle px-3.5 py-3 border-accent/40 text-accent"
+                title="Import & auto-sync this YouTube playlist"
+              >
+                <RefreshCw className={`h-4 w-4 ${importing ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{importing ? 'Syncing...' : 'Import Playlist'}</span>
+              </button>
+            )}
+            {liveParse?.valid && liveParse.videoId && !liveParse.playlistId && (
               <button
                 type="button"
                 onClick={handleAddToPlaylist}
@@ -130,7 +162,6 @@ export function QuickUrlBar({ compact = false }) {
           </div>
         </form>
 
-        {/* Live URL detection status */}
         {liveParse && (
           <div className="mt-3">
             {liveParse.valid ? (
