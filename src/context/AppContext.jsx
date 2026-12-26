@@ -58,17 +58,30 @@ function getInitialRoute() {
   };
 }
 
+const LAST_USER_STORAGE_KEY = 'yt_cinema_last_uid';
+
+function getItemTimestamp(item) {
+  const raw = item?.watchedAt || item?.updatedAt || item?.addedAt || item?.savedAt || item?.followedAt;
+  const ms = raw ? new Date(raw).getTime() : 0;
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
 function mergeByKey(cloudArr, localArr, key) {
   const map = new Map();
   for (const item of cloudArr || []) {
     if (item?.[key]) map.set(item[key], item);
   }
   for (const item of localArr || []) {
-    if (item?.[key] && !map.has(item[key])) {
+    if (!item?.[key]) continue;
+    const existing = map.get(item[key]);
+    if (!existing) {
       map.set(item[key], item);
+    } else if (getItemTimestamp(item) > getItemTimestamp(existing)) {
+      // Last-Write-Wins: preserve newer local progress/edits (e.g., after offline watching)
+      map.set(item[key], { ...existing, ...item });
     }
   }
-  return Array.from(map.values());
+  return Array.from(map.values()).sort((a, b) => getItemTimestamp(b) - getItemTimestamp(a));
 }
 
 export function AppProvider({ children }) {
@@ -86,9 +99,12 @@ export function AppProvider({ children }) {
   // Auth & Cloud Sync state
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
-  const [syncStatus, setSyncStatus] = useState('local'); // 'local' | 'syncing' | 'synced' | 'error'
+  const [syncStatus, setSyncStatus] = useState('local'); // 'local' | 'syncing' | 'synced' | 'error' | 'offline'
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [pendingMigration, setPendingMigration] = useState(null);
   const settingsSyncTimerRef = useRef(null);
+  const lastSyncAttemptRef = useRef(0);
 
   // Active video & playback state
   const [currentVideo, setCurrentVideo] = useState(() => {
@@ -235,12 +251,42 @@ export function AppProvider({ children }) {
 
   // Load cloud library on sign-in and detect LocalStorage items eligible for migration
   const hydrateFromCloud = useCallback(
-    async (authUser) => {
+    async (authUser, { silent = false } = {}) => {
       if (!authUser?.id || !supabase) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncStatus('offline');
+        return;
+      }
+      lastSyncAttemptRef.current = Date.now();
       setSyncStatus('syncing');
       try {
         const cloud = await fetchCloudLibrary(authUser.id);
         if (!cloud) return;
+
+        // Edge case: detect switching to a different account on the same browser to prevent data leakage
+        const prevUid = window.localStorage.getItem(LAST_USER_STORAGE_KEY);
+        const isDifferentAccount = Boolean(prevUid && prevUid !== authUser.id);
+        window.localStorage.setItem(LAST_USER_STORAGE_KEY, authUser.id);
+
+        if (isDifferentAccount) {
+          setPendingMigration(null);
+          setHistory(cloud.history || []);
+          setWatchLater(cloud.watchLater || []);
+          setFavorites(cloud.favorites || []);
+          setPlaylists(cloud.playlists || []);
+          setSubscriptions(cloud.subscriptions || []);
+          if (cloud.settings) {
+            setPreferences({ ...DEFAULT_PREFERENCES, ...(cloud.settings.preferences || {}) });
+            setNotes(cloud.settings.notes || {});
+            setHiddenChannels(cloud.settings.hiddenChannels || []);
+            setNotInterested(cloud.settings.notInterested || []);
+            setAnalyticsSessions(cloud.settings.analyticsSessions || []);
+          }
+          setLastSyncedAt(new Date().toISOString());
+          setSyncStatus('synced');
+          if (!silent) showToast('Switched account and loaded cloud library', 'success');
+          return;
+        }
 
         const localHistory = readStorage(STORAGE_KEYS.HISTORY, []);
         const localWatchLater = readStorage(STORAGE_KEYS.WATCH_LATER, []);
@@ -310,9 +356,10 @@ export function AppProvider({ children }) {
           }
         }
 
+        setLastSyncedAt(new Date().toISOString());
         setSyncStatus('synced');
       } catch {
-        setSyncStatus('error');
+        setSyncStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
       }
     },
     []
@@ -355,10 +402,49 @@ export function AppProvider({ children }) {
     };
   }, [hydrateFromCloud]);
 
+  // Clean OAuth ?code=... or #access_token=... from URL bar once signed in
+  useEffect(() => {
+    if (!user || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const hasOAuthParams =
+      url.searchParams.has('code') ||
+      url.hash.includes('access_token=') ||
+      url.hash.includes('refresh_token=');
+    if (hasOAuthParams) {
+      url.searchParams.delete('code');
+      url.hash = '';
+      window.history.replaceState({}, '', url.pathname + url.search);
+    }
+  }, [user]);
+
+  // Cross-device freshness: auto-sync when switching back to tab (>60s) or reconnecting online
+  useEffect(() => {
+    if (!user?.id || !supabase) return undefined;
+    const handleReSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastSyncAttemptRef.current > 60 * 1000) {
+        hydrateFromCloud(user, { silent: true });
+      }
+    };
+    window.addEventListener('visibilitychange', handleReSync);
+    window.addEventListener('online', handleReSync);
+    return () => {
+      window.removeEventListener('visibilitychange', handleReSync);
+      window.removeEventListener('online', handleReSync);
+    };
+  }, [user, hydrateFromCloud]);
+
+  const syncNow = useCallback(async () => {
+    if (!user?.id) return;
+    await hydrateFromCloud(user, { silent: false });
+    showToast('Cloud library synced', 'success');
+  }, [user, hydrateFromCloud, showToast]);
+
   const signInWithGoogle = useCallback(async () => {
     if (!isSupabaseConfigured || !supabase) {
-      showToast('Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY to enable Google Sign-In.', 'info');
-      return;
+      const msg = 'Configure VITE_SUPABASE_URL & VITE_SUPABASE_PUBLISHABLE_KEY to enable Sign-In.';
+      showToast(msg, 'info');
+      return msg;
     }
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
@@ -368,16 +454,35 @@ export function AppProvider({ children }) {
     });
     if (error) {
       showToast(error.message || 'Google sign-in failed.', 'error');
+      return error.message;
     }
+    return null;
   }, [showToast]);
+
+  const signInWithMagicLink = useCallback(
+    async (email) => {
+      if (!isSupabaseConfigured || !supabase) {
+        return { error: 'Supabase Auth is not configured.' };
+      }
+      const { error } = await supabase.auth.signInWithOtp({
+        email,
+        options: { emailRedirectTo: window.location.origin },
+      });
+      if (error) return { error: error.message };
+      showToast('Sign-in link sent to your email', 'success');
+      return { ok: true };
+    },
+    [showToast]
+  );
 
   const signOut = useCallback(async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
     setUser(null);
     setSyncStatus('local');
+    setLastSyncedAt(null);
     setPendingMigration(null);
-    showToast('Signed out — local mode active');
+    showToast('Signed out - local mode active');
   }, [showToast]);
 
   const migrateLocalToCloud = useCallback(async () => {
@@ -1241,8 +1346,13 @@ export function AppProvider({ children }) {
       authLoading,
       supabaseConfigured: isSupabaseConfigured,
       syncStatus,
+      lastSyncedAt,
+      authModalOpen,
+      setAuthModalOpen,
       pendingMigration,
       signInWithGoogle,
+      signInWithMagicLink,
+      syncNow,
       signOut,
       migrateLocalToCloud,
       dismissMigration,
@@ -1315,8 +1425,13 @@ export function AppProvider({ children }) {
       user,
       authLoading,
       syncStatus,
+      lastSyncedAt,
+      authModalOpen,
+      setAuthModalOpen,
       pendingMigration,
       signInWithGoogle,
+      signInWithMagicLink,
+      syncNow,
       signOut,
       migrateLocalToCloud,
       dismissMigration,

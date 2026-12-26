@@ -6,6 +6,7 @@ import { Sidebar } from './components/Sidebar.jsx';
 import { TopBar } from './components/TopBar.jsx';
 import { PersistentPlayer } from './components/PersistentPlayer.jsx';
 import { PlaylistModal } from './components/PlaylistModal.jsx';
+import { AuthModal } from './components/AuthModal.jsx';
 import { HomeView } from './views/HomeView.jsx';
 import { WatchView } from './views/WatchView.jsx';
 import { TrendingView } from './views/TrendingView.jsx';
@@ -173,6 +174,7 @@ export default function App() {
       </div>
 
       <PlaylistModal />
+      <AuthModal />
 
       {toast && (
         <div

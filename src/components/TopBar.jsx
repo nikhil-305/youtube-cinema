@@ -13,6 +13,7 @@ import {
   BarChart3,
   Settings,
   User,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.jsx';
 import { YouTubeLogo } from './YouTubeLogo.jsx';
@@ -34,7 +35,8 @@ export function TopBar() {
     authLoading,
     supabaseConfigured,
     syncStatus,
-    signInWithGoogle,
+    setAuthModalOpen,
+    syncNow,
     signOut,
   } = useApp();
 
@@ -252,7 +254,7 @@ export function TopBar() {
               type="button"
               disabled={authLoading}
               onClick={
-                supabaseConfigured ? signInWithGoogle : () => navigate('settings')
+                supabaseConfigured ? () => setAuthModalOpen(true) : () => navigate('settings')
               }
               className="btn-subtle py-1.5 px-3 text-xs"
               title={
@@ -291,7 +293,8 @@ export function TopBar() {
                 </div>
               </div>
 
-              <div className="px-2.5 py-2 flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <div className="px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div className="flex items-center gap-2 min-w-0">
                 {syncStatus === 'synced' ? (
                   <>
                     <Cloud className="h-3.5 w-3.5 text-emerald-500" />
@@ -305,9 +308,19 @@ export function TopBar() {
                 ) : (
                   <>
                     <CloudOff className="h-3.5 w-3.5 text-rose-400" />
-                    <span>Cloud sync error — using local cache</span>
+                    <span>{syncStatus === 'offline' ? 'Offline — local cache active' : 'Sync paused — local cache'}</span>
                   </>
                 )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => syncNow()}
+                  className="rounded-lg p-1 text-accent hover:bg-accent/10 shrink-0"
+                  title="Sync cloud library now"
+                  aria-label="Sync cloud library now"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                </button>
               </div>
 
               <div className="pt-1 space-y-0.5 border-t border-zinc-200/70 dark:border-white/[0.08]">
